@@ -3,12 +3,9 @@ name: Universal Multi-Platform Code Sync Hub
 on:
   schedule:
     - cron: '0 18 * * *' # 每天北京时间凌晨 2:00 自动运行
-  workflow_dispatch: # 支持手动一键触发同步
+  workflow_dispatch: # 手动触发同步
 
 jobs:
-  # ====================================================
-  # 阶段一：动态获取平台绑定账号，自动提取公开仓库列表
-  # ====================================================
   discover-repos:
     runs-on: ubuntu-latest
     outputs:
@@ -16,67 +13,61 @@ jobs:
       gitee_user: ${{ steps.prep.outputs.gitee_user }}
       gitlab_user: ${{ steps.prep.outputs.gitlab_user }}
       gitcode_user: ${{ steps.prep.outputs.gitcode_user }}
+      github_mirror_user: ${{ steps.prep.outputs.github_mirror_user }}
       has_gitee: ${{ steps.prep.outputs.has_gitee }}
       has_gitlab: ${{ steps.prep.outputs.has_gitlab }}
       has_gitcode: ${{ steps.prep.outputs.has_gitcode }}
+      has_github_mirror: ${{ steps.prep.outputs.has_github_mirror }}
     steps:
-      # 1. 自动诊断并识别已配置 Token 的平台用户名
       - name: Diagnostic & Auto-Discover Platform Usernames
         id: prep
         run: |
-          # 检查 Gitee
           if [ -n "${{ secrets.GITEE_TOKEN }}" ]; then
             GITEE_USER=$(curl -s "https://gitee.com/api/v5/user?access_token=${{ secrets.GITEE_TOKEN }}" | jq -r '.login // empty')
             if [ -n "$GITEE_USER" ] && [ "$GITEE_USER" != "null" ]; then
               echo "gitee_user=$GITEE_USER" >> $GITHUB_OUTPUT
               echo "has_gitee=true" >> $GITHUB_OUTPUT
-              echo "✅ Gitee 用户识别成功: $GITEE_USER"
             fi
           fi
 
-          # 检查 GitLab
           if [ -n "${{ secrets.GITLAB_TOKEN }}" ]; then
             GITLAB_USER=$(curl -s --header "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" "https://gitlab.com/api/v4/user" | jq -r '.username // empty')
             if [ -n "$GITLAB_USER" ] && [ "$GITLAB_USER" != "null" ]; then
               echo "gitlab_user=$GITLAB_USER" >> $GITHUB_OUTPUT
               echo "has_gitlab=true" >> $GITHUB_OUTPUT
-              echo "✅ GitLab 用户识别成功: $GITLAB_USER"
             fi
           fi
 
-          # 检查 GitCode
           if [ -n "${{ secrets.GITCODE_TOKEN }}" ]; then
             GITCODE_USER=$(curl -s "https://api.gitcode.com/api/v5/user?access_token=${{ secrets.GITCODE_TOKEN }}" | jq -r '.login // empty')
             if [ -n "$GITCODE_USER" ] && [ "$GITCODE_USER" != "null" ]; then
               echo "gitcode_user=$GITCODE_USER" >> $GITHUB_OUTPUT
               echo "has_gitcode=true" >> $GITHUB_OUTPUT
-              echo "✅ GitCode 用户识别成功: $GITCODE_USER"
             fi
           fi
 
-      # 2. 调用 GitHub API 获取当前用户所有非 Fork 的公开仓库列表
+          if [ -n "${{ secrets.GH_MIRROR_TOKEN }}" ]; then
+            MIRROR_USER=$(curl -s -H "Authorization: token ${{ secrets.GH_MIRROR_TOKEN }}" "https://api.github.com/user" | jq -r '.login // empty')
+            if [ -n "$MIRROR_USER" ] && [ "$MIRROR_USER" != "null" ]; then
+              echo "github_mirror_user=$MIRROR_USER" >> $GITHUB_OUTPUT
+              echo "has_github_mirror=true" >> $GITHUB_OUTPUT
+            fi
+          fi
+
       - name: Get GitHub Repository List
         id: get-list
         run: |
           GITHUB_USER="${{ github.repository_owner }}"
           CURRENT_REPO="${{ github.event.repository.name }}"
           
-          echo "🔍 正在扫描 GitHub 用户 [$GITHUB_USER] 的公开仓库..."
-          
-          REPOS=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/users/${GITHUB_USER}/repos?per_page=100" \
-            | jq -c --arg SELF "$CURRENT_REPO" '[.[] | select(.fork == false and .name != $SELF) | .name]')
+          REPOS=$(GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh repo list "$GITHUB_USER" --source --public --limit 1000 --json name -q '[.[].name | select(. != "'$CURRENT_REPO'")]')
           
           if [ "$REPOS" = "[]" ] || [ -z "$REPOS" ]; then
             echo "❌ 未检测到需要同步的公开仓库"
             exit 1
           fi
-          echo "📢 准备同步以下仓库队列: $REPOS"
           echo "repo_list=$REPOS" >> $GITHUB_OUTPUT
 
-  # ====================================================
-  # 阶段二：并行矩阵（Matrix）自动建库 & 镜像推送
-  # ====================================================
   sync-matrix:
     needs: discover-repos
     runs-on: ubuntu-latest
@@ -89,66 +80,111 @@ jobs:
       - name: Auto-Create Remote Repositories
         run: |
           REPO="${{ matrix.repo }}"
-          echo "🛠️ 正在确保远程仓库 [$REPO] 存在..."
 
-          # Gitee 建库
           if [ "${{ needs.discover-repos.outputs.has_gitee }}" = "true" ]; then
-            curl -s -X POST "https://gitee.com/api/v5/user/repos" \
-              -H "Content-Type: application/json" \
-              -d '{"access_token":"${{ secrets.GITEE_TOKEN }}","name":"'"$REPO"'","private":false,"auto_init":false}' > /dev/null
+            curl -s -X POST "https://gitee.com/api/v5/user/repos" -H "Content-Type: application/json" -d '{"access_token":"${{ secrets.GITEE_TOKEN }}","name":"'"$REPO"'","private":false,"auto_init":false}' > /dev/null
           fi
 
-          # GitLab 建库
           if [ "${{ needs.discover-repos.outputs.has_gitlab }}" = "true" ]; then
-            curl -s -X POST "https://gitlab.com/api/v4/projects" \
-              -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" \
-              -H "Content-Type: application/json" \
-              -d '{"name":"'"$REPO"'","visibility":"public","initialize_with_readme":false}' > /dev/null
+            curl -s -X POST "https://gitlab.com/api/v4/projects" -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" -H "Content-Type: application/json" -d '{"name":"'"$REPO"'","visibility":"public","initialize_with_readme":false}' > /dev/null
           fi
 
-          # GitCode 建库
           if [ "${{ needs.discover-repos.outputs.has_gitcode }}" = "true" ]; then
-            curl -s -X POST "https://api.gitcode.com/api/v5/user/repos?access_token=${{ secrets.GITCODE_TOKEN }}" \
-              -H "Content-Type: application/json" \
-              -d '{"name":"'"$REPO"'","private":false,"auto_init":false}' > /dev/null
+            curl -s -X POST "https://api.gitcode.com/api/v5/user/repos?access_token=${{ secrets.GITCODE_TOKEN }}" -H "Content-Type: application/json" -d '{"name":"'"$REPO"'","private":false,"auto_init":false}' > /dev/null
+          fi
+
+          if [ "${{ needs.discover-repos.outputs.has_github_mirror }}" = "true" ]; then
+            curl -s -X POST "https://api.github.com/user/repos" -H "Authorization: token ${{ secrets.GH_MIRROR_TOKEN }}" -H "Accept: application/vnd.github.v3+json" -d '{"name":"'"$REPO"'","private":false,"auto_init":false}' > /dev/null
           fi
 
       - name: Sync Code & Git Tags
         run: |
           REPO="${{ matrix.repo }}"
           GITHUB_USER="${{ github.repository_owner }}"
-          GITEE_USER="${{ needs.discover-repos.outputs.gitee_user }}"
-          GITLAB_USER="${{ needs.discover-repos.outputs.gitlab_user }}"
-          GITCODE_USER="${{ needs.discover-repos.outputs.gitcode_user }}"
-
-          git clone --mirror "https://github.com/${GITHUB_USER}/$REPO.git" temp_repo
+          
+          git clone --mirror "https://github.com/${GITHUB_USER}/$REPO.git" temp_repo || { echo "❌ 克隆源仓库失败"; exit 1; }
           cd temp_repo
 
-          # 推送到 Gitee
+          echo "📦 正在检测并拉取潜在的 Git LFS 大文件..."
+          git lfs fetch --all 2>/dev/null || true
+          # ========================================================
+
           if [ "${{ needs.discover-repos.outputs.has_gitee }}" = "true" ]; then
-            echo "🚀 镜像推送到 Gitee..."
-            git push --mirror "https://${GITEE_USER}:${{ secrets.GITEE_TOKEN }}@gitee.com/${GITEE_USER}/$REPO.git" || echo "⚠️ Gitee 代码同步失败"
+            GITEE_USER="${{ needs.discover-repos.outputs.gitee_user }}"
+            REMOTE_URL="https://${GITEE_USER}:${{ secrets.GITEE_TOKEN }}@gitee.com/${GITEE_USER}/$REPO.git"
+            git lfs push --all "$REMOTE_URL" 2>/dev/null || true  # 先推 LFS
+            git push --mirror "$REMOTE_URL" || { echo "❌ Gitee 代码同步失败"; exit 1; }
           fi
 
-          # 推送到 GitLab
           if [ "${{ needs.discover-repos.outputs.has_gitlab }}" = "true" ]; then
-            echo "🚀 镜像推送到 GitLab..."
-            git push --mirror "https://oauth2:${{ secrets.GITLAB_TOKEN }}@gitlab.com/${GITLAB_USER}/$REPO.git" || echo "⚠️ GitLab 代码同步失败"
+            GITLAB_USER="${{ needs.discover-repos.outputs.gitlab_user }}"
+            PROJECT_ID="${GITLAB_USER}%2F${REPO}"
+            
+            echo "🔧 正在解除 GitLab 仓库的默认分支保护..."
+            curl -s -X DELETE -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" "https://gitlab.com/api/v4/projects/$PROJECT_ID/protected_branches/main" > /dev/null
+            curl -s -X DELETE -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" "https://gitlab.com/api/v4/projects/$PROJECT_ID/protected_branches/master" > /dev/null
+            
+            REMOTE_URL="https://oauth2:${{ secrets.GITLAB_TOKEN }}@gitlab.com/${GITLAB_USER}/$REPO.git"
+            git lfs push --all "$REMOTE_URL" 2>/dev/null || true  # 先推 LFS
+            git push --mirror "$REMOTE_URL" || { echo "❌ GitLab 代码同步失败"; exit 1; }
           fi
 
-          # 推送到 GitCode
           if [ "${{ needs.discover-repos.outputs.has_gitcode }}" = "true" ]; then
-            echo "🚀 镜像推送到 GitCode..."
-            git push --mirror "https://${GITCODE_USER}:${{ secrets.GITCODE_TOKEN }}@gitcode.com/${GITCODE_USER}/$REPO.git" || echo "⚠️ GitCode 代码同步失败"
+            GITCODE_USER="${{ needs.discover-repos.outputs.gitcode_user }}"
+            REMOTE_URL="https://${GITCODE_USER}:${{ secrets.GITCODE_TOKEN }}@gitcode.com/${GITCODE_USER}/$REPO.git"
+            git lfs push --all "$REMOTE_URL" 2>/dev/null || true  # 先推 LFS
+            git push --mirror "$REMOTE_URL" || { echo "❌ GitCode 代码同步失败"; exit 1; }
+          fi
+
+          if [ "${{ needs.discover-repos.outputs.has_github_mirror }}" = "true" ]; then
+            GITHUB_MIRROR_USER="${{ needs.discover-repos.outputs.github_mirror_user }}"
+            REMOTE_URL="https://${GITHUB_MIRROR_USER}:${{ secrets.GH_MIRROR_TOKEN }}@github.com/${GITHUB_MIRROR_USER}/$REPO.git"
+            git lfs push --all "$REMOTE_URL" 2>/dev/null || true  # 先推 LFS
+            git push --mirror "$REMOTE_URL" || { echo "❌ GitHub 镜像推送失败！请检查 Token 是否包含 workflow 权限"; exit 1; }
           fi
 
           cd ..
           rm -rf temp_repo
 
+      - name: Sync Releases to GitHub Mirror
+        if: ${{ needs.discover-repos.outputs.has_github_mirror == 'true' }}
+        continue-on-error: true 
+        run: |
+          SOURCE_REPO="${{ github.repository_owner }}/${{ matrix.repo }}"
+          DEST_REPO="${{ needs.discover-repos.outputs.github_mirror_user }}/${{ matrix.repo }}"
+          
+          GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release list -R "$SOURCE_REPO" --limit 100 --json tagName -q 'reverse | .[].tagName' > tags.txt || true
+          
+          if [ ! -s tags.txt ]; then exit 0; fi
+          
+          for TAG in $(cat tags.txt); do
+            if GH_TOKEN="${{ secrets.GH_MIRROR_TOKEN }}" gh release view "$TAG" -R "$DEST_REPO" >/dev/null 2>&1; then continue; fi
+            
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release view "$TAG" -R "$SOURCE_REPO" --json name,body,isPrerelease > meta.json
+            REL_NAME=$(jq -r '.name // ""' meta.json)
+            jq -r '.body // ""' meta.json > notes.txt
+            IS_PRE=$(jq -r '.isPrerelease' meta.json)
+            
+            PRERELEASE_FLAG=""
+            [ "$IS_PRE" = "true" ] && PRERELEASE_FLAG="--prerelease"
+            
+            mkdir -p release_assets
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release download "$TAG" -R "$SOURCE_REPO" --dir release_assets 2>/dev/null || true
+            
+            shopt -s nullglob
+            ASSETS=(release_assets/*)
+            
+            GH_TOKEN="${{ secrets.GH_MIRROR_TOKEN }}" gh release create "$TAG" "${ASSETS[@]}" -R "$DEST_REPO" --title "$REL_NAME" --notes-file notes.txt $PRERELEASE_FLAG || echo "❌ Release $TAG 同步失败"
+            
+            shopt -u nullglob
+            rm -rf release_assets meta.json notes.txt
+          done
+
       - name: Sync Releases to Gitee
         if: ${{ needs.discover-repos.outputs.has_gitee == 'true' }}
         uses: trustedinster/sync-release-gitee@v1.3
         continue-on-error: true
+        timeout-minutes: 10
         with:
           gitee_owner: ${{ needs.discover-repos.outputs.gitee_user }}
           gitee_repo: ${{ matrix.repo }}
